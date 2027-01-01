@@ -14,7 +14,7 @@ import time
 import uuid
 from pathlib import Path
 
-from core import (PASS,FAIL,UNKNOWN,Sample,Hold,Monitor,angle_error,world_vector,hover_ok,hover_details,save_yaml)
+from core import (PASS,FAIL,UNKNOWN,Sample,Hold,Monitor,angle_error,world_vector,hover_ok,hover_details,save_yaml,path_windows)
 from lifecycle import Lifecycle, LifecycleError, port_available, wait_port_available
 
 TOPICS = ["/dragon/uav/nav","/dragon/uav/cog/odom","/dragon/flight_state",
@@ -638,9 +638,12 @@ class Session:
         interval,pre,post=reference["interval"],reference["pre"],reference["post"]
         origin=self.cfg["origin"]
         waypoints=reference["waypoints"]
-        commands=[(start+pre+i*interval,tuple(a+b for a,b in zip(origin,w))) for i,w in enumerate(waypoints)]
+        points=[tuple(a+b for a,b in zip(origin,w)) for w in waypoints]
+        windows=path_windows(points)
+        commands=[(start+pre+i*interval,p) for i,p in enumerate(points)]
         end=commands[-1][0]+post
-        history=[(start,tuple(origin))]
+        # 事前ホバリングは点0。計測時刻で有効なWaypointを選ぶ。
+        history=[(start,0)]
         j=0
         maxlate=0.
         print("[事前ホバリング] 開始",flush=True)
@@ -653,8 +656,8 @@ class Session:
             for s in self.drain():
                 if s.t>end:
                     continue
-                target=next((p for t,p in reversed(history) if s.t>=t),tuple(origin))
-                monitor.observe(s,target)
+                active=next((i for t,i in reversed(history) if s.t>=t),0)
+                monitor.observe(s,points[active],windows[active])
             if monitor.status is not None:
                 break
             if now<=end and self.state()!=5:
@@ -672,7 +675,8 @@ class Session:
                 # 同一目標は既存軌道同様に再送しない。
                 if target!=self.target:
                     self.publish(target,stamp=now)
-                    history.append((now,target))
+                # 同一点の滞在でも区間は更新する。古い線分を残し続けない。
+                history.append((now,j))
                 j+=1
                 if j==len(commands):
                     print("[事後ホバリング] 開始",flush=True)

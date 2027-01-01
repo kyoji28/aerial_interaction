@@ -48,7 +48,8 @@ def run():
     def keyed(rows):
         return {tuple(r[k] for k in ("XY_Kp","XY_Ki","XY_Kd")):tuple(r[k] for k in ("1回目","2回目","3回目","条件判定")) for r in rows}
     same=keyed(nr)==keyed(fr)
-    columns=("最大X偏差_m","最大Y偏差_m","最大Z偏差_m","最大傾斜角_deg","最大Yaw誤差_deg",
+    columns=("最大経路逸脱_m","経路逸脱連続超過最大_s","最大経路投影進捗_m",
+             "最大X偏差_m","最大Y偏差_m","最大Z偏差_m","最大傾斜角_deg","最大Yaw誤差_deg",
              "最終維持窓最大X偏差_m","最終維持窓最大Y偏差_m","最終維持窓最大Z偏差_m",
              "最大計測間隔_s","最大指令遅延_s","計測数","実測リアルタイムファクタ")
     def metrics(rows):

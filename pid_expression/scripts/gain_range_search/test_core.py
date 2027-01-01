@@ -1,4 +1,6 @@
 import csv
+import copy
+import json
 import math
 import tempfile
 import unittest
@@ -8,6 +10,8 @@ import yaml
 from core import *
 
 CFG=yaml.safe_load(Path(__file__).with_name("config.yaml").read_text())
+ORIGIN=(0,0,1)
+ORIGIN_WINDOW=path_windows([ORIGIN])[0]
 
 
 class CoreTests(unittest.TestCase):
@@ -68,50 +72,176 @@ class CoreTests(unittest.TestCase):
     def test_pass(self):
         m=Monitor(CFG,0,26,28)
         for i in range(561):
-            m.observe(Sample(i/20,(0,0,1),0,0,5),(0,0,1))
+            m.observe(Sample(i/20,(0,0,1),0,0,5),ORIGIN,ORIGIN_WINDOW)
         self.assertEqual(m.finish()[0],PASS)
         self.assertIn("最大X偏差_m",m.metrics())
 
     def test_persistent_exceed(self):
         m=Monitor(CFG,0,26,28)
-        for i in range(11):
-            m.observe(Sample(i/20,(1.3,0,1),0,0,5),(0,0,1))
+        for i in range(math.ceil(CFG["limits"]["exceed_seconds"] * 20) + 1):
+            m.observe(Sample(i/20,(1.3,0,1),0,0,5),ORIGIN,ORIGIN_WINDOW)
         self.assertEqual(m.finish()[0],FAIL)
 
     def test_short_exceed_not_fail(self):
         m=Monitor(CFG,0,26,28)
         for i in range(561):
-            m.observe(Sample(i/20,((1.3 if i<8 else 0),0,1),0,0,5),(0,0,1))
+            m.observe(Sample(i/20,((1.3 if i<8 else 0),0,1),0,0,5),ORIGIN,ORIGIN_WINDOW)
         self.assertEqual(m.finish()[0],PASS)
 
     def test_independent_thresholds(self):
+        # 経路とYawは別の持続タイマ。連続時間を合算しない。
         m=Monitor(CFG,0,26,28)
         for i in range(561):
-            x,y=((1.3,0) if i<8 else (0,1.3) if i<16 else (0,0))
-            m.observe(Sample(i/20,(x,y,1),0,0,5),(0,0,1))
+            x=.7 if i<8 else 0
+            yaw=math.radians(35) if 8<=i<16 else 0
+            m.observe(Sample(i/20,(x,0,1),0,yaw,5),ORIGIN,ORIGIN_WINDOW)
         self.assertEqual(m.finish()[0],PASS)
+        self.assertAlmostEqual(m.metrics()["経路逸脱連続超過最大_s"],.35)
+
+    def test_path_projection_3d_and_endpoint_clamping(self):
+        windows=path_windows([(0,0,1),(2,0,1)])
+        distance,progress=path_projection((1,.3,1.4),windows[1])
+        self.assertAlmostEqual(distance,.5)
+        self.assertAlmostEqual(progress,1.)
+        self.assertEqual(path_projection((3,0,1),windows[1]),(1.,2.))
+        self.assertEqual(path_projection((-1,0,1),windows[1]),(1.,0.))
+        # 斜めの3次元線分。
+        self.assertAlmostEqual(path_projection((1,1,2),path_windows(
+            [(0,0,1),(2,2,3)])[1])[0],0.)
+
+    def test_path_window_current_previous_only(self):
+        points=[(0,0,1),(2,0,1),(2,2,1),(0,2,1),(0,0,1)]
+        windows=path_windows(points)
+        # 現在の線分に加え、一つ前は許容。二つ前や未来は除外。
+        self.assertEqual(path_projection((1,0,1),windows[2]),(0.,1.))
+        self.assertEqual(path_projection((2,1,1),windows[2]),(0.,3.))
+        self.assertEqual(path_projection((1,0,1),windows[3])[0],1.)
+        self.assertEqual(path_projection((1,2,1),windows[1])[0],2.)
+        self.assertEqual(path_projection((0,0,1),windows[0]),(0.,0.))
+
+    def test_path_duplicate_waypoint(self):
+        points=[ORIGIN,(2,0,1),(2,0,1),(2,2,1)]
+        windows=path_windows(points)
+        self.assertEqual(path_projection((1,0,1),windows[2]),(0.,1.))
+        self.assertEqual(path_projection((2,0,1),windows[2]),(0.,2.))
+        self.assertEqual(path_projection((1,0,1),windows[3])[0],1.)
+        self.assertEqual(path_projection((2,1,1),windows[3]),(0.,3.))
+        self.assertEqual(path_projection((0,0,1),path_windows([ORIGIN,ORIGIN])[1]),(0.,0.))
+
+    def test_target_lag_on_path_not_failure(self):
+        m=Monitor(CFG,0,26,28)
+        p=(2,0,1)
+        window=path_windows([ORIGIN,p])[1]
+        for i in range(561):
+            # 旧X偏差閾値1.2mを超えるが、経路上にいる。
+            if i<40:
+                m.observe(Sample(i/20,(.2,0,1),0,0,5),p,window)
+            else:
+                m.observe(Sample(i/20,ORIGIN,0,0,5),ORIGIN,ORIGIN_WINDOW)
+        self.assertEqual(m.finish()[0],PASS)
+        self.assertAlmostEqual(m.metrics()["最大X偏差_m"],1.8)
+        self.assertAlmostEqual(m.metrics()["最大経路逸脱_m"],0.)
+        self.assertAlmostEqual(m.metrics()["最大経路投影進捗_m"],.2)
+
+    def test_path_threshold_boundary(self):
+        m=Monitor(CFG,0,26,28)
+        self.assertEqual(CFG["limits"]["path_distance"],.6)
+        for i in range(561):
+            pos=(.6,0,1) if i<40 else ORIGIN
+            m.observe(Sample(i/20,pos,0,0,5),ORIGIN,ORIGIN_WINDOW)
+        self.assertEqual(m.finish()[0],PASS)
+        self.assertAlmostEqual(m.metrics()["最大経路逸脱_m"],.6)
+        self.assertEqual(m.metrics()["経路逸脱連続超過最大_s"],0.)
+
+    def test_path_exceed_continues_across_switch(self):
+        m=Monitor(CFG,0,26,28)
+        points=[ORIGIN,(2,0,1),(2,2,1)]
+        windows=path_windows(points)
+        for i in range(math.ceil(CFG["limits"]["exceed_seconds"] * 20) + 1):
+            active=1 if i<5 else 2
+            m.observe(Sample(i/20,(1,-.61,1),0,0,5),points[active],windows[active])
+        self.assertEqual(m.finish(),(FAIL,"経路逸脱連続超過"))
+        self.assertAlmostEqual(m.metrics()["経路逸脱連続超過最大_s"],math.ceil(CFG["limits"]["exceed_seconds"] * 20)/20)
+        self.assertAlmostEqual(m.metrics()["最大経路逸脱_m"],.61)
+        self.assertEqual(json.loads(m.metrics()["閾値超過詳細"])["経路逸脱"],[[0.,None]])
+
+    def test_path_exceed_resets_after_return(self):
+        m=Monitor(CFG,0,26,28)
+        for i in range(561):
+            x=.61 if i<8 or 10<=i<18 else 0
+            m.observe(Sample(i/20,(x,0,1),0,0,5),ORIGIN,ORIGIN_WINDOW)
+        self.assertEqual(m.finish()[0],PASS)
+        self.assertEqual(len(json.loads(m.metrics()["閾値超過詳細"])["経路逸脱"]),2)
+
+    def test_final_window_still_endpoint_not_path(self):
+        m=Monitor(CFG,0,26,28)
+        # 最後の線分上で停止しても、最終目標から離れていれば不合格。
+        window=path_windows([(1,0,1),ORIGIN])[1]
+        for i in range(561):
+            m.observe(Sample(i/20,(.3,0,1),0,0,5),ORIGIN,window)
+        self.assertEqual(m.finish(),(FAIL,"最終位置維持条件を満たさない"))
+        self.assertAlmostEqual(m.metrics()["最大経路逸脱_m"],0.)
+
+    def test_attitude_limits_unchanged(self):
+        for field,reason in (("tilt","傾斜角連続超過"),("yaw","Yaw誤差連続超過")):
+            with self.subTest(field=field):
+                m=Monitor(CFG,0,26,28)
+                for i in range(math.ceil(CFG["limits"]["exceed_seconds"] * 20) + 1):
+                    s=Sample(i/20,ORIGIN,0,0,5)
+                    setattr(s,field,math.radians(31))
+                    m.observe(s,ORIGIN,ORIGIN_WINDOW)
+                self.assertEqual(m.finish(),(FAIL,reason))
+
+    def test_ground_unchanged(self):
+        m=Monitor(CFG,0,26,28)
+        m.observe(Sample(0,(0,0,0),0,0,5),ORIGIN,ORIGIN_WINDOW)
+        self.assertEqual(m.finish(),(FAIL,"CoGが地面以下に到達"))
+
+    def test_path_config_validation(self):
+        for value in (0,-.1,float("nan"),float("inf"),[.6]):
+            config=copy.deepcopy(CFG)
+            config["limits"]["path_distance"]=value
+            with self.assertRaises(ValueError):
+                validate(config)
+        config=copy.deepcopy(CFG)
+        del config["limits"]["path_distance"]
+        config["limits"]["position"]=[1.2,1.2,.6]
+        with self.assertRaises(ValueError):
+            validate(config)
+
+    def test_path_metrics_csv_roundtrip(self):
+        m=Monitor(CFG,0,26,28)
+        m.observe(Sample(0,(.61,0,1),0,0,5),ORIGIN,ORIGIN_WINDOW)
+        with tempfile.TemporaryDirectory() as tmp:
+            d=Path(tmp)
+            j=Journal(d,CFG,"baseline")
+            row,_=j.allocate(tuple(CFG["baseline_xy"]),"探索",1,0)
+            j.complete(row,UNKNOWN,"テスト",m.metrics())
+            j=Journal(d,CFG,"baseline",True)
+            self.assertAlmostEqual(float(j.rows[0]["最大経路逸脱_m"]),.61)
+            self.assertIn("経路逸脱",json.loads(j.rows[0]["閾値超過詳細"]))
 
     def test_missing_sample(self):
         m=Monitor(CFG,0,26,28)
         for t in (0,.05,.1,.3):
-            m.observe(Sample(t,(0,0,1),0,0,5),(0,0,1))
+            m.observe(Sample(t,(0,0,1),0,0,5),ORIGIN,ORIGIN_WINDOW)
         self.assertEqual(m.finish()[0],UNKNOWN)
 
     def test_final_error(self):
         m=Monitor(CFG,0,26,28)
         for i in range(561):
-            m.observe(Sample(i/20,(.16,0,1),0,0,5),(0,0,1))
+            m.observe(Sample(i/20,(.16,0,1),0,0,5),ORIGIN,ORIGIN_WINDOW)
         self.assertEqual(m.finish()[0],FAIL)
 
     def test_final_window_not_extended(self):
         m=Monitor(CFG,0,26,28)
         for i in range(540):
-            m.observe(Sample(i/20,(0,0,1),0,0,5),(0,0,1))
+            m.observe(Sample(i/20,(0,0,1),0,0,5),ORIGIN,ORIGIN_WINDOW)
         self.assertEqual(m.finish()[0],UNKNOWN)
 
     def test_flight_state(self):
         m=Monitor(CFG,0,26,28)
-        m.observe(Sample(0,(0,0,1),0,0,4),(0,0,1))
+        m.observe(Sample(0,(0,0,1),0,0,4),ORIGIN,ORIGIN_WINDOW)
         self.assertEqual(m.finish()[0],FAIL)
 
     def test_resume_and_retries(self):

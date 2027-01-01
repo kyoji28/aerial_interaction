@@ -22,7 +22,8 @@ FIELDS = [
     "最大傾斜角_deg", "最大Yaw誤差_deg", "連続超過最大秒", "閾値超過詳細",
     "最終X偏差_m", "最終Y偏差_m", "最終Z偏差_m", "最終維持判定",
     "最大計測間隔_s", "最大指令遅延_s", "計測数", "事前PID項", "事前ホバリング実測",
-    "実測リアルタイムファクタ", "速度設定", "GUI", "復旧方法", "着陸結果", "設定Z_Kp", "設定Z_Ki", "設定Z_Kd", "ゲイン反映時刻_sim_s", "軌道開始時刻_sim_s", "評価終了時刻_sim_s", "最終維持窓最大X偏差_m", "最終維持窓最大Y偏差_m", "最終維持窓最大Z偏差_m", "rosbag品質", "実行ステータス"
+    "実測リアルタイムファクタ", "速度設定", "GUI", "復旧方法", "着陸結果", "設定Z_Kp", "設定Z_Ki", "設定Z_Kd", "ゲイン反映時刻_sim_s", "軌道開始時刻_sim_s", "評価終了時刻_sim_s", "最終維持窓最大X偏差_m", "最終維持窓最大Y偏差_m", "最終維持窓最大Z偏差_m", "rosbag品質", "実行ステータス",
+    "最大経路逸脱_m", "経路逸脱連続超過最大_s", "最大経路投影進捗_m"
 ]
 SUMMARY_FIELDS = ["XY_Kp","XY_Ki","XY_Kd","1回目","2回目","3回目","条件判定","試行番号一覧","合格回数","不合格回数","判定不能実行回数"]
 
@@ -90,8 +91,11 @@ def validate(cfg):
         if any(not isinstance(v,(float,int)) or not math.isfinite(v) or v <= 0 for v in cfg[group].values()):
             raise ValueError("閾値が不正: "+group)
     l = cfg["limits"]
-    values = l["position"] + [v for k,v in l.items() if k != "position"]
-    if len(l["position"]) != 3 or any(not math.isfinite(v) or v <= 0 for v in values):
+    required = {"path_distance", "angle_deg", "exceed_seconds", "final_position",
+                "final_hold", "sample_gap", "command_lateness"}
+    if set(l) != required:
+        raise ValueError("limitsの項目が不正（旧positionをpath_distanceに変更してください）")
+    if any(not isinstance(v,(int,float)) or not math.isfinite(v) or v <= 0 for v in l.values()):
         raise ValueError("判定閾値が不正")
     if l["final_hold"] >= 5 or l["sample_gap"] >= l["exceed_seconds"]:
         raise ValueError("維持時間または計測間隔が不正")
@@ -193,16 +197,49 @@ class Hold:
         return ok and t-self.since >= self.duration - 1e-9
 
 
+def path_windows(points):
+    """Waypointごとに、直前・現在の有限線分を古い順に用意する。
+    各線分は (始点, 終点, 始点までの経路長[m])。点0では原点への距離。
+    同一Waypointが続く場合もインデックスを省略しない。
+    """
+    segments=[]
+    length=0.
+    for i,b in enumerate(points):
+        a=points[i-1] if i else b
+        segments.append((a,b,length))
+        length+=math.dist(a,b)
+    return [tuple(segments[max(0,i-1):i+1]) for i in range(len(segments))]
+
+
+def path_projection(pos, segments):
+    """候補有限線分への3次元最短距離と最近接点の経路長座標[m]。
+    複数の最近接点が同距離なら経路長の小さい方を採用する。
+    """
+    candidates=[]
+    for a,b,offset in segments:
+        v=tuple(y-x for x,y in zip(a,b))
+        norm2=sum(x*x for x in v)
+        u=0. if norm2==0. else max(0.,min(1.,sum(
+            (p-x)*d for p,x,d in zip(pos,a,v))/norm2))
+        closest=tuple(x+u*d for x,d in zip(a,v))
+        candidates.append((math.dist(pos,closest),offset+u*math.sqrt(norm2)))
+    return min(candidates)
+
+
 class Monitor:
-    """全受信サンプルで閾値・持続時間・最終窓を比較。欠測は不合格と区別。"""
+    """経路逸脱・姿勢の持続超過と最終位置窓を比較。欠測は不合格と区別。"""
     def __init__(self, cfg, start, final_start, end):
         self.l = cfg["limits"]
         self.start, self.final_start, self.end = start, final_start, end
         self.last = None
         self.maxima = [0.]*5
-        self.since = [None]*5
-        self.longest = [0.]*5
-        self.crossings = [[] for _ in range(5)]
+        # 軸別の目標偏差は記録用。合否に用いるのは経路距離・傾斜・Yaw。
+        self.names = ("経路逸脱", "傾斜角", "Yaw誤差")
+        self.since = [None]*3
+        self.longest = [0.]*3
+        self.crossings = [[] for _ in self.names]
+        self.max_path = 0.
+        self.max_projected_progress = 0.
         self.final_max = [0.]*3
         self.final_count = self.count = 0
         self.final_first = self.final_last = None
@@ -210,13 +247,13 @@ class Monitor:
         self.last_error = None
         self.status = None
         self.reason = ""
-        self.thresholds = self.l["position"] + [math.radians(self.l["angle_deg"])]*2
+        self.thresholds = [self.l["path_distance"]] + [math.radians(self.l["angle_deg"])]*2
 
     def stop(self, status, reason):
         if self.status is None:
             self.status, self.reason = status, reason
 
-    def observe(self, s, target):
+    def observe(self, s, target, segments):
         if self.status is not None:
             return
         if s.t < self.start:
@@ -236,16 +273,22 @@ class Monitor:
         if not all(map(math.isfinite,error)):
             self.stop(UNKNOWN,"計測値が非有限")
             return
+        distance,progress = path_projection(s.pos,segments)
+        if not math.isfinite(distance) or not math.isfinite(progress):
+            self.stop(UNKNOWN,"経路距離が非有限")
+            return
         self.last, self.last_error = s.t, error
         self.count += 1
+        self.maxima = [max(a,b) for a,b in zip(self.maxima,error)]
+        self.max_path = max(self.max_path,distance)
+        self.max_projected_progress = max(self.max_projected_progress,progress)
         if s.pos[2] <= 0:
             self.stop(FAIL,"CoGが地面以下に到達")
             return
         if s.state != 5:
             self.stop(FAIL, f"飛行状態異常: {s.state}")
             return
-        for i, (e,lim) in enumerate(zip(error,self.thresholds)):
-            self.maxima[i] = max(self.maxima[i],e)
+        for i, (e,lim) in enumerate(zip((distance,s.tilt,s.yaw),self.thresholds)):
             if e > lim:
                 if self.since[i] is None:
                     self.since[i] = s.t
@@ -253,7 +296,7 @@ class Monitor:
                 dt = s.t-self.since[i]
                 self.longest[i] = max(self.longest[i],dt)
                 if dt+1e-9 >= self.l["exceed_seconds"]:
-                    self.stop(FAIL, ["X偏差","Y偏差","Z偏差","傾斜角","Yaw誤差"][i]+"連続超過")
+                    self.stop(FAIL, self.names[i]+"連続超過")
             else:
                 if self.since[i] is not None:
                     self.crossings[i][-1][1] = round(s.t-self.start,6)
@@ -280,8 +323,12 @@ class Monitor:
 
     def metrics(self):
         d = dict(zip(FIELDS[21:26], self.maxima[:3]+[math.degrees(x) for x in self.maxima[3:]]))
-        d.update({"連続超過最大秒":max(self.longest),"閾値超過詳細":json.dumps(self.crossings),
+        d.update({"連続超過最大秒":max(self.longest),"閾値超過詳細":json.dumps(dict(zip(self.names,self.crossings)),ensure_ascii=False),
                   "最大計測間隔_s":self.max_gap,"計測数":self.count})
+        if self.count:
+            d.update({"最大経路逸脱_m":self.max_path,
+                      "経路逸脱連続超過最大_s":self.longest[0],
+                      "最大経路投影進捗_m":self.max_projected_progress})
         if self.final_count:
             d.update(dict(zip(("最終維持窓最大X偏差_m","最終維持窓最大Y偏差_m","最終維持窓最大Z偏差_m"),self.final_max)))
             d.update(dict(zip(("最終X偏差_m","最終Y偏差_m","最終Z偏差_m"),self.last_error[:3])))

@@ -29,9 +29,10 @@ hover:
   joint: 0.04
   hold: 1.0
 limits:
-  position: [1.2, 1.2, 0.6]
+  # 現在・直前の有限線分への3次元最短距離 [m]
+  path_distance: 0.6
   angle_deg: 30
-  exceed_seconds: 0.5
+  exceed_seconds: 1.5
   final_position: 0.15
   final_hold: 2.0
   # 追加の計測品質判定。サンプル欠落は判定不能。
