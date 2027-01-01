@@ -736,6 +736,7 @@ class Session:
             rows["ゲイン反映時刻_sim_s"]=begin
             rows["軌道開始時刻_sim_s"]=begin+ref["pre"]
             end=begin+ref["pre"]+(len(ref["waypoints"])-1)*ref["interval"]+ref["post"]
+            # 最終目標点への距離を、全評価28秒の終了直前の固定窓で判定する。
             monitor=Monitor(self.cfg,begin,end-self.cfg["limits"]["final_hold"],end)
             self.clear_samples()
             self.rpc("unpause")

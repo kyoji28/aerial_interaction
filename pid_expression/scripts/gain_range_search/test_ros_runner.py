@@ -77,7 +77,7 @@ class TrajectoryTests(unittest.TestCase):
         a,b,c=(0,0,1),(1,0,1),(1,1,1)
         with tempfile.TemporaryDirectory() as tmp:
             session=Session(CFG,Path(tmp))
-            m=Monitor(CFG,0,12,14)
+            m=Monitor(CFG,0,14-CFG["limits"]["final_hold"],14)
             times=iter([i/20 for i in range(282) if i!=60])
             now=[0.]
             observations={}

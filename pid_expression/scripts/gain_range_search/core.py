@@ -23,7 +23,8 @@ FIELDS = [
     "最終X偏差_m", "最終Y偏差_m", "最終Z偏差_m", "最終維持判定",
     "最大計測間隔_s", "最大指令遅延_s", "計測数", "事前PID項", "事前ホバリング実測",
     "実測リアルタイムファクタ", "速度設定", "GUI", "復旧方法", "着陸結果", "設定Z_Kp", "設定Z_Ki", "設定Z_Kd", "ゲイン反映時刻_sim_s", "軌道開始時刻_sim_s", "評価終了時刻_sim_s", "最終維持窓最大X偏差_m", "最終維持窓最大Y偏差_m", "最終維持窓最大Z偏差_m", "rosbag品質", "実行ステータス",
-    "最大経路逸脱_m", "経路逸脱連続超過最大_s", "最大経路投影進捗_m"
+    "最大経路逸脱_m", "経路逸脱連続超過最大_s", "最大経路投影進捗_m",
+    "最終位置距離_m", "最終維持窓最大距離_m"
 ]
 SUMMARY_FIELDS = ["XY_Kp","XY_Ki","XY_Kd","1回目","2回目","3回目","条件判定","試行番号一覧","合格回数","不合格回数","判定不能実行回数"]
 
@@ -97,7 +98,7 @@ def validate(cfg):
         raise ValueError("limitsの項目が不正（旧positionをpath_distanceに変更してください）")
     if any(not isinstance(v,(int,float)) or not math.isfinite(v) or v <= 0 for v in l.values()):
         raise ValueError("判定閾値が不正")
-    if l["final_hold"] >= 5 or l["sample_gap"] >= l["exceed_seconds"]:
+    if l["final_hold"] >= 5 or l["sample_gap"] >= min(l["exceed_seconds"],l["final_hold"]):
         raise ValueError("維持時間または計測間隔が不正")
     if cfg["simulation"]["physics_step"] != .001:
         raise ValueError("物理刻みは既存worldの0.001秒を維持")
@@ -240,7 +241,11 @@ class Monitor:
         self.crossings = [[] for _ in self.names]
         self.max_path = 0.
         self.max_projected_progress = 0.
+        # 各軸の最大偏差は参考値。判定には同じサンプルの3次元距離を使う。
         self.final_max = [0.]*3
+        self.final_max_distance = 0.
+        self.final_last_error = None
+        self.final_last_distance = None
         self.final_count = self.count = 0
         self.final_first = self.final_last = None
         self.max_gap = 0.
@@ -256,7 +261,7 @@ class Monitor:
     def observe(self, s, target, segments):
         if self.status is not None:
             return
-        if s.t < self.start:
+        if s.t < self.start or s.t > self.end:
             return
         if self.last is not None and s.t == self.last:
             return
@@ -307,15 +312,21 @@ class Monitor:
                 self.final_first = s.t
             self.final_last = s.t
             self.final_max = [max(a,b) for a,b in zip(self.final_max,error[:3])]
+            self.final_last_error = error[:3]
+            self.final_last_distance = math.hypot(*error[:3])
+            self.final_max_distance = max(self.final_max_distance,self.final_last_distance)
+
+    def final_window_complete(self):
+        gap = self.l["sample_gap"]
+        return (self.final_count >= 2 and self.final_first-self.final_start <= gap+1e-9
+                and self.end-self.final_last <= gap+1e-9)
 
     def finish(self):
         if self.status is not None:
             return self.status,self.reason
-        gap = self.l["sample_gap"]
-        if (self.final_first is None or self.final_first-self.final_start > gap or
-                self.end-self.final_last > gap or self.final_count < 2):
-            self.stop(UNKNOWN,"事後ホバリング最終2秒の計測欠落")
-        elif max(self.final_max) > self.l["final_position"]:
+        if not self.final_window_complete():
+            self.stop(UNKNOWN,f"事後ホバリング最終{self.l['final_hold']:g}秒の計測欠落")
+        elif self.final_max_distance > self.l["final_position"]:
             self.stop(FAIL,"最終位置維持条件を満たさない")
         else:
             self.stop(PASS,"全判定条件を満たした")
@@ -331,8 +342,11 @@ class Monitor:
                       "最大経路投影進捗_m":self.max_projected_progress})
         if self.final_count:
             d.update(dict(zip(("最終維持窓最大X偏差_m","最終維持窓最大Y偏差_m","最終維持窓最大Z偏差_m"),self.final_max)))
-            d.update(dict(zip(("最終X偏差_m","最終Y偏差_m","最終Z偏差_m"),self.last_error[:3])))
-            d["最終維持判定"] = "満たす" if self.status == PASS else ("満たさない" if max(self.final_max)>self.l["final_position"] else "未完了")
+            d.update(dict(zip(("最終X偏差_m","最終Y偏差_m","最終Z偏差_m"),self.final_last_error)))
+            d.update({"最終位置距離_m":self.final_last_distance,
+                      "最終維持窓最大距離_m":self.final_max_distance})
+            d["最終維持判定"] = ("未完了" if not self.final_window_complete() else
+                                "満たさない" if self.final_max_distance>self.l["final_position"] else "満たす")
         return d
 
 

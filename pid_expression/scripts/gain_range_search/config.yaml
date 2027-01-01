@@ -33,8 +33,10 @@ limits:
   path_distance: 0.6
   angle_deg: 30
   exceed_seconds: 1.5
-  final_position: 0.15
-  final_hold: 2.0
+  # 最終目標点への3次元ユークリッド距離 [m]（各軸偏差ではない）
+  final_position: 0.4
+  # 評価終了直前の固定窓 [シミュレーション秒]
+  final_hold: 1.0
   # 追加の計測品質判定。サンプル欠落は判定不能。
   sample_gap: 0.10
   command_lateness: 0.10

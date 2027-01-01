@@ -70,27 +70,32 @@ class CoreTests(unittest.TestCase):
             self.assertFalse(hover_ok(q, CFG))
 
     def test_pass(self):
-        m=Monitor(CFG,0,26,28)
+        m=Monitor(CFG,0,28-CFG["limits"]["final_hold"],28)
         for i in range(561):
             m.observe(Sample(i/20,(0,0,1),0,0,5),ORIGIN,ORIGIN_WINDOW)
         self.assertEqual(m.finish()[0],PASS)
         self.assertIn("最大X偏差_m",m.metrics())
 
     def test_persistent_exceed(self):
-        m=Monitor(CFG,0,26,28)
-        for i in range(math.ceil(CFG["limits"]["exceed_seconds"] * 20) + 1):
+        m=Monitor(CFG,0,28-CFG["limits"]["final_hold"],28)
+        n=math.ceil(CFG["limits"]["exceed_seconds"] * 20)
+        for i in range(n+1):
             m.observe(Sample(i/20,(1.3,0,1),0,0,5),ORIGIN,ORIGIN_WINDOW)
-        self.assertEqual(m.finish()[0],FAIL)
+            if i<n:
+                self.assertIsNone(m.status)
+        self.assertEqual(m.finish(),(FAIL,"経路逸脱連続超過"))
 
     def test_short_exceed_not_fail(self):
-        m=Monitor(CFG,0,26,28)
+        m=Monitor(CFG,0,28-CFG["limits"]["final_hold"],28)
         for i in range(561):
             m.observe(Sample(i/20,((1.3 if i<8 else 0),0,1),0,0,5),ORIGIN,ORIGIN_WINDOW)
         self.assertEqual(m.finish()[0],PASS)
 
     def test_independent_thresholds(self):
-        # 経路とYawは別の持続タイマ。連続時間を合算しない。
-        m=Monitor(CFG,0,26,28)
+        # 経路とYawは別の持続タイマ。合算すると0.5秒を超える条件で検証する。
+        cfg=copy.deepcopy(CFG)
+        cfg["limits"]["exceed_seconds"]=.5
+        m=Monitor(cfg,0,28-cfg["limits"]["final_hold"],28)
         for i in range(561):
             x=.7 if i<8 else 0
             yaw=math.radians(35) if 8<=i<16 else 0
@@ -129,7 +134,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(path_projection((0,0,1),path_windows([ORIGIN,ORIGIN])[1]),(0.,0.))
 
     def test_target_lag_on_path_not_failure(self):
-        m=Monitor(CFG,0,26,28)
+        m=Monitor(CFG,0,28-CFG["limits"]["final_hold"],28)
         p=(2,0,1)
         window=path_windows([ORIGIN,p])[1]
         for i in range(561):
@@ -144,7 +149,7 @@ class CoreTests(unittest.TestCase):
         self.assertAlmostEqual(m.metrics()["最大経路投影進捗_m"],.2)
 
     def test_path_threshold_boundary(self):
-        m=Monitor(CFG,0,26,28)
+        m=Monitor(CFG,0,28-CFG["limits"]["final_hold"],28)
         self.assertEqual(CFG["limits"]["path_distance"],.6)
         for i in range(561):
             pos=(.6,0,1) if i<40 else ORIGIN
@@ -154,7 +159,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(m.metrics()["経路逸脱連続超過最大_s"],0.)
 
     def test_path_exceed_continues_across_switch(self):
-        m=Monitor(CFG,0,26,28)
+        m=Monitor(CFG,0,28-CFG["limits"]["final_hold"],28)
         points=[ORIGIN,(2,0,1),(2,2,1)]
         windows=path_windows(points)
         for i in range(math.ceil(CFG["limits"]["exceed_seconds"] * 20) + 1):
@@ -166,7 +171,10 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(json.loads(m.metrics()["閾値超過詳細"])["経路逸脱"],[[0.,None]])
 
     def test_path_exceed_resets_after_return(self):
-        m=Monitor(CFG,0,26,28)
+        # 2回の超過時間を誤って合算すると不合格となるテスト用閾値。
+        cfg=copy.deepcopy(CFG)
+        cfg["limits"]["exceed_seconds"]=.5
+        m=Monitor(cfg,0,28-cfg["limits"]["final_hold"],28)
         for i in range(561):
             x=.61 if i<8 or 10<=i<18 else 0
             m.observe(Sample(i/20,(x,0,1),0,0,5),ORIGIN,ORIGIN_WINDOW)
@@ -174,18 +182,19 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(len(json.loads(m.metrics()["閾値超過詳細"])["経路逸脱"]),2)
 
     def test_final_window_still_endpoint_not_path(self):
-        m=Monitor(CFG,0,26,28)
+        m=Monitor(CFG,0,28-CFG["limits"]["final_hold"],28)
         # 最後の線分上で停止しても、最終目標から離れていれば不合格。
-        window=path_windows([(1,0,1),ORIGIN])[1]
+        x=CFG["limits"]["final_position"]+.1
+        window=path_windows([(x+.1,0,1),ORIGIN])[1]
         for i in range(561):
-            m.observe(Sample(i/20,(.3,0,1),0,0,5),ORIGIN,window)
+            m.observe(Sample(i/20,(x,0,1),0,0,5),ORIGIN,window)
         self.assertEqual(m.finish(),(FAIL,"最終位置維持条件を満たさない"))
         self.assertAlmostEqual(m.metrics()["最大経路逸脱_m"],0.)
 
     def test_attitude_limits_unchanged(self):
         for field,reason in (("tilt","傾斜角連続超過"),("yaw","Yaw誤差連続超過")):
             with self.subTest(field=field):
-                m=Monitor(CFG,0,26,28)
+                m=Monitor(CFG,0,28-CFG["limits"]["final_hold"],28)
                 for i in range(math.ceil(CFG["limits"]["exceed_seconds"] * 20) + 1):
                     s=Sample(i/20,ORIGIN,0,0,5)
                     setattr(s,field,math.radians(31))
@@ -193,7 +202,7 @@ class CoreTests(unittest.TestCase):
                 self.assertEqual(m.finish(),(FAIL,reason))
 
     def test_ground_unchanged(self):
-        m=Monitor(CFG,0,26,28)
+        m=Monitor(CFG,0,28-CFG["limits"]["final_hold"],28)
         m.observe(Sample(0,(0,0,0),0,0,5),ORIGIN,ORIGIN_WINDOW)
         self.assertEqual(m.finish(),(FAIL,"CoGが地面以下に到達"))
 
@@ -210,7 +219,7 @@ class CoreTests(unittest.TestCase):
             validate(config)
 
     def test_path_metrics_csv_roundtrip(self):
-        m=Monitor(CFG,0,26,28)
+        m=Monitor(CFG,0,28-CFG["limits"]["final_hold"],28)
         m.observe(Sample(0,(.61,0,1),0,0,5),ORIGIN,ORIGIN_WINDOW)
         with tempfile.TemporaryDirectory() as tmp:
             d=Path(tmp)
@@ -222,25 +231,119 @@ class CoreTests(unittest.TestCase):
             self.assertIn("経路逸脱",json.loads(j.rows[0]["閾値超過詳細"]))
 
     def test_missing_sample(self):
-        m=Monitor(CFG,0,26,28)
+        m=Monitor(CFG,0,28-CFG["limits"]["final_hold"],28)
         for t in (0,.05,.1,.3):
             m.observe(Sample(t,(0,0,1),0,0,5),ORIGIN,ORIGIN_WINDOW)
         self.assertEqual(m.finish()[0],UNKNOWN)
 
     def test_final_error(self):
-        m=Monitor(CFG,0,26,28)
+        m=Monitor(CFG,0,28-CFG["limits"]["final_hold"],28)
+        # 閾値を設定値から取得。経路上で停止しても最終地点から遠ければ不合格。
+        x=CFG["limits"]["final_position"]+.01
+        window=path_windows([(x,0,1),ORIGIN])[1]
         for i in range(561):
-            m.observe(Sample(i/20,(.16,0,1),0,0,5),ORIGIN,ORIGIN_WINDOW)
+            m.observe(Sample(i/20,(x,0,1),0,0,5),ORIGIN,window)
+        self.assertEqual(m.finish(),(FAIL,"最終位置維持条件を満たさない"))
+        self.assertAlmostEqual(m.metrics()["最終維持窓最大距離_m"],x)
+
+    def final_case(self, position_at):
+        # 幾何学・時間窓のテストは固定のテスト用設定を使用し、
+        # 実験configの閾値を変更しても期待値が変わらないようにする。
+        cfg=copy.deepcopy(CFG)
+        cfg["limits"].update({"path_distance":.6,"final_position":.4,
+                              "final_hold":1.,"sample_gap":.1})
+        m=Monitor(cfg,0,27,28)
+        for i in range(561):
+            t=i/20
+            m.observe(Sample(t,position_at(t),0,0,5),ORIGIN,ORIGIN_WINDOW)
+        return m
+
+    def test_final_distance_diagonal_3d(self):
+        # 各軸が0.4m未満でも、3次元距離が0.4m超なら不合格。
+        m=self.final_case(lambda t:(.25,.25,1.25) if t>=27 else ORIGIN)
+        self.assertEqual(m.finish(),(FAIL,"最終位置維持条件を満たさない"))
+        self.assertAlmostEqual(m.metrics()["最終維持窓最大距離_m"],math.sqrt(3)*.25)
+        self.assertEqual(m.metrics()["最終維持判定"],"満たさない")
+
+    def test_final_distance_boundary_and_inside(self):
+        for p in ((.4,0,1),(.2,.2,1.2)):
+            with self.subTest(position=p):
+                m=self.final_case(lambda t:p if t>=27 else ORIGIN)
+                self.assertEqual(m.finish()[0],PASS)
+                self.assertAlmostEqual(m.metrics()["最終位置距離_m"],math.dist(p,ORIGIN))
+                self.assertEqual(m.metrics()["最終維持判定"],"満たす")
+
+    def test_final_distance_not_norm_of_independent_maxima(self):
+        # 独立に記録したX/Y/Z最大偏差のノルムは半径を超えるが、
+        # 同時刻の距離は全サンプルで0.3mなので合格。
+        m=self.final_case(lambda t:ORIGIN if t<27 else
+                          (.3,0,1) if t<27.3 else (0,.3,1) if t<27.6 else (0,0,1.3))
+        self.assertEqual(m.finish()[0],PASS)
+        metrics=m.metrics()
+        for axis in "XYZ":
+            self.assertAlmostEqual(metrics["最終維持窓最大"+axis+"偏差_m"],.3)
+        self.assertAlmostEqual(metrics["最終維持窓最大距離_m"],.3)
+
+    def test_final_distance_window_start(self):
+        # 27秒より前の逸脱は最終窓の合否には使わない。
+        m=self.final_case(lambda t:(.5,0,1) if t<27 else ORIGIN)
+        self.assertEqual(m.finish()[0],PASS)
+        self.assertAlmostEqual(m.metrics()["最終維持窓最大距離_m"],0.)
+        # 27秒ちょうどは窓に含む。最後には目標に戻っても不合格。
+        m=self.final_case(lambda t:(.5,0,1) if t==27 else ORIGIN)
         self.assertEqual(m.finish()[0],FAIL)
+        self.assertAlmostEqual(m.metrics()["最終位置距離_m"],0.)
+        self.assertAlmostEqual(m.metrics()["最終維持窓最大距離_m"],.5)
+
+    def test_final_distance_window_end(self):
+        # 28秒ちょうどは対象。28秒以降のサンプルで救済しない。
+        m=self.final_case(lambda t:(.5,0,1) if t==28 else ORIGIN)
+        m.observe(Sample(28.05,ORIGIN,0,0,5),ORIGIN,ORIGIN_WINDOW)
+        self.assertEqual(m.finish()[0],FAIL)
+        self.assertAlmostEqual(m.metrics()["最終位置距離_m"],.5)
+        self.assertEqual(m.count,561)
+
+    def test_final_distance_missing_window(self):
+        cfg=copy.deepcopy(CFG)
+        cfg["limits"].update({"final_hold":1.,"final_position":.4,"sample_gap":.1})
+        m=Monitor(cfg,0,27,28)
+        for i in range(553):
+            m.observe(Sample(i/20,ORIGIN,0,0,5),ORIGIN,ORIGIN_WINDOW)
+        m.observe(Sample(28.05,ORIGIN,0,0,5),ORIGIN,ORIGIN_WINDOW)
+        self.assertEqual(m.finish(),(UNKNOWN,"事後ホバリング最終1秒の計測欠落"))
+        self.assertEqual(m.metrics()["最終維持判定"],"未完了")
+
+    def test_final_distance_csv_roundtrip(self):
+        m=self.final_case(lambda t:(.3,0,1) if t>=27 else ORIGIN)
+        status,reason=m.finish()
+        with tempfile.TemporaryDirectory() as tmp:
+            d=Path(tmp)
+            j=Journal(d,CFG,"baseline")
+            row,_=j.allocate(tuple(CFG["baseline_xy"]),"探索",1,0)
+            j.complete(row,status,reason,m.metrics())
+            j=Journal(d,CFG,"baseline",True)
+            row=j.rows[0]
+            self.assertAlmostEqual(float(row["最終位置距離_m"]),.3)
+            self.assertAlmostEqual(float(row["最終維持窓最大距離_m"]),.3)
+            self.assertEqual(row["最終維持判定"],"満たす")
+
+    def test_final_settings_validation(self):
+        for key,value in (("final_position",0),("final_position",float("inf")),
+                          ("final_hold",0),("final_hold",5),
+                          ("final_hold",CFG["limits"]["sample_gap"])):
+            cfg=copy.deepcopy(CFG)
+            cfg["limits"][key]=value
+            with self.subTest(key=key,value=value),self.assertRaises(ValueError):
+                validate(cfg)
 
     def test_final_window_not_extended(self):
-        m=Monitor(CFG,0,26,28)
+        m=Monitor(CFG,0,28-CFG["limits"]["final_hold"],28)
         for i in range(540):
             m.observe(Sample(i/20,(0,0,1),0,0,5),ORIGIN,ORIGIN_WINDOW)
         self.assertEqual(m.finish()[0],UNKNOWN)
 
     def test_flight_state(self):
-        m=Monitor(CFG,0,26,28)
+        m=Monitor(CFG,0,28-CFG["limits"]["final_hold"],28)
         m.observe(Sample(0,(0,0,1),0,0,4),ORIGIN,ORIGIN_WINDOW)
         self.assertEqual(m.finish()[0],FAIL)
 
