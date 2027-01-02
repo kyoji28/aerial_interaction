@@ -10,11 +10,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 
-from core import PASS, Monitor, Sample, hover_details, hover_ok
+from core import PASS, UNKNOWN, Monitor, Sample, hover_details, hover_ok
 from ros_runner import EnvironmentError_, Process, Session, wait_port_closed
 
 CFG=yaml.safe_load(Path(__file__).with_name("config.yaml").read_text())
@@ -118,6 +118,66 @@ class TrajectoryTests(unittest.TestCase):
             self.assertEqual(observations[10.025],(a,((c,c),(c,a))))
             self.assertAlmostEqual(m.metrics()["最大経路逸脱_m"],0.)
             self.assertAlmostEqual(m.metrics()["最大経路投影進捗_m"],2+2**.5)
+
+
+class TrialOrderTests(unittest.TestCase):
+    def test_one_hover_then_bag_then_gain_and_no_landing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d=Path(tmp)
+            session=Session(CFG,d)
+            session.rospy=Mock()
+            session.rospy.Time.now.return_value.to_sec.return_value=1.
+            session.rospy.get_param.return_value={}
+            session.fixed_controller={}
+            session.fixed_servo={}
+            actual={a:dict(zip(("p_gain","i_gain","d_gain"),CFG["baseline_"+a]))
+                    for a in ("xy","z","roll_pitch","yaw")}
+            ordered=[]
+            session.prepare=Mock(side_effect=lambda:ordered.append("prepare"))
+            session.begin_bag=Mock(side_effect=lambda bag:ordered.append("bag_start"))
+            session.publish=Mock(side_effect=lambda *a,**k:ordered.append("initial_nav"))
+            session.sample=Mock(return_value=Sample(1.,(0,0,1),0,0,5))
+            session.pid_snapshot=Mock(return_value={})
+            def gains(target=None,keep_paused=False):
+                ordered.append("candidate_gain" if target else "verify_gain")
+                return actual
+            session.gains=Mock(side_effect=gains)
+            session.clock=Mock(return_value=1.)
+            session.state=Mock(return_value=5)
+            session.rpc=Mock(side_effect=lambda *a,**k:ordered.append("unpause"))
+            def trajectory(*args):
+                ordered.append("trajectory")
+                return PASS,"mock",0.
+            session.trajectory=Mock(side_effect=trajectory)
+            def end_bag(*args):
+                ordered.append("bag_stop")
+                return "正常",{}
+            session.end_bag=Mock(side_effect=end_bag)
+            ref={"pre":1.,"post":5.,"interval":2.,"waypoints":[(0.,0.,0.)]*12}
+            with patch("ros_runner.shutil.disk_usage",return_value=Mock(free=99*1024**3)),contextlib.redirect_stdout(io.StringIO()):
+                status,_,metrics=session.execute(tuple(CFG["baseline_xy"]),d/"trial_0001.bag",ref)
+            self.assertEqual(status,PASS)
+            self.assertEqual(metrics["rosbag確認"],"正常")
+            self.assertEqual(ordered,["prepare","bag_start","initial_nav","candidate_gain","unpause","trajectory","verify_gain","bag_stop"])
+            session.prepare.assert_called_once()
+            session.publish.assert_called_once_with(CFG["origin"],yaw=True)
+            session.gains.assert_any_call(tuple(CFG["baseline_xy"]),keep_paused=True)
+
+    def test_prepare_failure_is_unknown_without_recovery_flight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d=Path(tmp)
+            session=Session(CFG,d)
+            session.prepare=Mock(side_effect=EnvironmentError_("離陸タイムアウト"))
+            session.begin_bag=Mock()
+            session.gains=Mock()
+            session.end_bag=Mock(return_value=("未作成",{}))
+            with patch("ros_runner.shutil.disk_usage",return_value=Mock(free=99*1024**3)):
+                status,reason,metrics=session.execute((0,0,0),d/"trial_0001.bag",{})
+            self.assertEqual((status,reason),(UNKNOWN,"離陸タイムアウト"))
+            session.prepare.assert_called_once()
+            session.begin_bag.assert_not_called()
+            session.gains.assert_not_called()
+            session.end_bag.assert_called_once()
 
 
 if __name__=="__main__":

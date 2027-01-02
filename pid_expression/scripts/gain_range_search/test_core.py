@@ -380,14 +380,14 @@ class CoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             d=Path(tmp);(d/"rosbag").mkdir()
             j=Journal(d,CFG,"pilot")
-            for i in range(2):
+            for i in range(CFG["max_retries"]+1):
                 self.assertEqual(j.progress(c,"探索")[2],(1,i))
                 row,_=j.allocate(c,"探索",1,i)
                 j.complete(row,UNKNOWN,"テスト",{})
             self.assertEqual(j.progress(c,"探索"),([UNKNOWN,PENDING,PENDING],UNKNOWN,None))
             j=Journal(d,CFG,"pilot",True)
             self.assertEqual(j.progress(c,"探索"),([UNKNOWN,PENDING,PENDING],UNKNOWN,None))
-            self.assertEqual(len(j.rows),2)
+            self.assertEqual(len(j.rows),CFG["max_retries"]+1)
 
     def test_hover_angular_velocity_revision(self):
         s = Sample(
@@ -402,11 +402,15 @@ class CoreTests(unittest.TestCase):
     def test_retry_config_revision(self):
         import copy
         validate(CFG)
-        self.assertEqual(CFG["max_retries"],1)
-        wrong=copy.deepcopy(CFG)
-        wrong["max_retries"]=2
-        with self.assertRaises(ValueError):
-            validate(wrong)
+        self.assertEqual(CFG["max_retries"],2)
+        self.assertEqual(CFG["startup_attempts"],3)
+        for key,value in (("max_retries",-1),("max_retries",1.5),
+                          ("startup_attempts",0),("startup_attempts",3.5),
+                          ("restart_wait",-1)):
+            wrong=copy.deepcopy(CFG)
+            wrong[key]=value
+            with self.subTest(key=key,value=value),self.assertRaises(ValueError):
+                validate(wrong)
 
     def test_three_passes(self):
         c=tuple(CFG["baseline_xy"])

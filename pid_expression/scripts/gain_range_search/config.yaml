@@ -10,8 +10,12 @@ baseline_yaw: [10, 0.3, 5]
 # 少数条件は変更可能。基準条件は別途3回確認される。
 pilot_xy: [[0, 0, 0], [1, 0.03, 4], [8, 0.1, 4]]
 repetitions: 3
-# 初回1回 + 判定不能時の再試行1回 = 最大2回（繰り返し番号ごと）
-max_retries: 1
+# 飛行準備・評価の判定不能時：初回 + 再試行2回（繰り返し番号ごと）
+max_retries: 2
+# Gazebo/ROSの起動失敗は同じ試行番号内で再起動（初回を含め3回）
+startup_attempts: 3
+# 全プロセスの終了・両ポート解放後、次の起動まで実時間で待つ秒数
+restart_wait: 3.0
 origin: [0.0, 0.0, 1.0]
 joints:
   joint1_pitch: 0.0
@@ -47,12 +51,13 @@ timeout:
   joints: 20
   takeoff: 30
   hover: 30
-  land: 20
   odom: 0.5
   reconfigure: 5
   bag: 10
   clock: 5
   trajectory: 30
+  # ROS通信停止などで試行プロセスが応答しない場合の実時間上限
+  worker_wall: 600
 simulation:
   gui: true
   # 1=従来設定。2等はpilotで比較検証する。0や無制限は不可。

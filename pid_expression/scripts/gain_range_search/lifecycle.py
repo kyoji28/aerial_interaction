@@ -156,16 +156,22 @@ class Lifecycle:
         self.old_env=os.environ.get(SESSION_KEY)
         os.environ[SESSION_KEY]=token
 
+    def clear_environment(self):
+        """所有ロックを保持したまま、試行の全プロセス・両ポートの解放を確認。"""
+        if self.token is None:
+            raise LifecycleError("専用環境の所有記録なし")
+        cleanup_owned(self.token,self.ports)
+        for p in self.ports:
+            wait_port_available(p)
+        if find_owned(self.token,self.ports):
+            raise LifecycleError("専用環境プロセスが残っています")
+
     def finish(self):
         """管理対象の終了と両ポートの解放を確認。異常時は記録を保持。"""
         try:
             if self.token is None:
                 return
-            cleanup_owned(self.token,self.ports)
-            for p in self.ports:
-                wait_port_available(p)
-            if find_owned(self.token,self.ports):
-                raise LifecycleError("専用環境プロセスが残っています")
+            self.clear_environment()
             self.state.unlink(missing_ok=True)
             print("PID探索用Gazebo・ROSノード・roscoreの終了、両専用ポートの解放を確認",flush=True)
         finally:

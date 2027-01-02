@@ -1,6 +1,5 @@
 """DRAGON/Gazeboの実験インターフェース。既存制御コードは変更しない。"""
 import collections
-import contextlib
 import json
 import math
 import os
@@ -12,10 +11,11 @@ import sys
 import threading
 import time
 import uuid
+import traceback
 from pathlib import Path
 
 from core import (PASS,FAIL,UNKNOWN,Sample,Hold,Monitor,angle_error,world_vector,hover_ok,hover_details,save_yaml,path_windows)
-from lifecycle import Lifecycle, LifecycleError, port_available, wait_port_available
+from lifecycle import SESSION_KEY, LifecycleError, port_available, wait_port_available
 
 TOPICS = ["/dragon/uav/nav","/dragon/uav/cog/odom","/dragon/flight_state",
           "/dragon/debug/pose/pid","/dragon/joint_states","/dragon/uav/baselink/odom","/tf","/tf_static"]
@@ -28,7 +28,7 @@ class EnvironmentError_(RuntimeError):
 
 
 class HoverTimeout(EnvironmentError_):
-    """基準条件不成立。通信異常がなければ基準ゲインのまま着陸を試みる。"""
+    """基準ホバリング条件不成立。"""
 
 
 class Process:
@@ -131,7 +131,7 @@ def isolated_environment(cfg):
 
 
 class Session:
-    def __init__(self,cfg,directory):
+    def __init__(self,cfg,directory,trial=0,attempt=1):
         self.cfg,self.directory=cfg,Path(directory)
         self.t=cfg["timeout"]
         self.core,self.launch,self.bag=None,None,None
@@ -141,21 +141,20 @@ class Session:
         self.cache={}
         self.queue=collections.deque(maxlen=20000)
         self.overflow=False
-        self.epoch=0
         self.clock_last=None
         self.clock_wall=time.monotonic()
-        self.generation=0
+        self.trial,self.attempt=trial,attempt
+        self.log_prefix=f"trial_{trial:04d}_start_{attempt:02d}"
         self.target=tuple(cfg["origin"])
         self.verified_fixed=None
-        self.baseline_verified=False
-        self.last_physics=None
-        self.lifecycle=Lifecycle((cfg["simulation"]["master_port"],cfg["simulation"]["gazebo_port"]),directory)
 
     def start(self):
-        self.lifecycle.acquire()
+        # 試行専用の新しいPythonプロセス。ROSの初期化は1回だけ。
+        if not os.environ.get(SESSION_KEY):
+            raise EnvironmentError_("探索管理プロセスの所有記録がありません")
         isolated_environment(self.cfg)
-        self.lifecycle.activate()
-        self.core=Process(["roscore","-p",str(self.cfg["simulation"]["master_port"])],self.directory/"roscore.log")
+        self.core=Process(["roscore","-p",str(self.cfg["simulation"]["master_port"])],
+                          self.directory/"process_logs"/(self.log_prefix+"_roscore.log"))
         import rospy
         import rosgraph
         from aerial_robot_msgs.msg import FlightNav,PoseControlPid
@@ -181,105 +180,51 @@ class Session:
         subprocess.run(["rosparam","set","/use_sim_time","true"],check=True,timeout=self.t["ready"])
         rospy.init_node("dragon_xy_pid_search",anonymous=True,disable_signals=True)
         self.master=rosgraph.Master(rospy.get_name())
-        self.restart()
+        self.start_gazebo()
 
     def close(self):
-        # 終了処理中に再度Ctrl+C/SIGTERMを受けても停止処理を途中で打ち切らない。
+        """記録→Gazebo/DRAGON→roscoreの順に停止。親は別途全プロセスを確認する。"""
         handlers={}
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGINT,signal.SIGTERM):
                 handlers[sig]=signal.signal(sig,signal.SIG_IGN)
-        ok=True
-        if self.lifecycle.token is not None:
-            print("PID探索専用環境の終了処理中（Gazebo・ROS・roscore）...",flush=True)
         try:
-            if self.bag:
-                try:
-                    self.bag.stop(self.t["bag"])
-                except Exception as e:
-                    print("記録プロセス終了失敗:",e,file=sys.stderr)
-                    ok=False
-                self.bag=None
-            if self.launch and self.launch.alive() and self.verified_fixed is not None:
-                try:
-                    self.gains(self.cfg["baseline_xy"])
-                except Exception as e:
-                    print("終了時の基準ゲイン復元失敗（専用シミュレーションを停止）:",e,file=sys.stderr)
-            try:
-                self.disconnect()
-            except Exception as e:
-                print("ROS接続の解除失敗:",e,file=sys.stderr)
-            for attr in ("launch","core"):
+            for attr in ("bag","launch","core"):
                 process=getattr(self,attr)
                 if process:
                     try:
-                        process.stop()
+                        process.stop(self.t["bag"] if attr=="bag" else 35)
                     except Exception as e:
-                        print("プロセス終了失敗:",attr,e,file=sys.stderr)
+                        print(f"[終了処理] {attr}: {e}（親プロセスで再確認）",file=sys.stderr,flush=True)
                     finally:
                         setattr(self,attr,None)
         finally:
-            try:
-                # 個別停止に失敗しても最後に探索全体の所有IDで再確認・回収。
-                self.lifecycle.finish()
-            except Exception as e:
-                print("終了確認失敗:",e,"／次回起動時に所有情報を使って回収します。",file=sys.stderr)
-                ok=False
-            finally:
-                for sig,handler in handlers.items():
-                    signal.signal(sig,handler)
-        return ok
+            for sig,handler in handlers.items():
+                signal.signal(sig,handler)
 
-    def disconnect(self):
-        for s in self.subs:
-            s.unregister()
-        for p in self.pubs.values():
-            p.unregister()
-        self.subs=[]
-        self.pubs={}
-        with self.lock:
-            self.epoch+=1
-            self.cache.clear()
-            self.queue.clear()
-            self.overflow=False
-
-    def restart(self):
-        self.disconnect()
-        if self.launch:
-            print("旧Gazebo・DRAGONノードを終了しています...",flush=True)
-            self.launch.stop()
-            wait_port_closed(self.cfg["simulation"]["gazebo_port"])
-            self.launch=None
-            print("旧Gazeboの終了・専用ポート解放を確認",flush=True)
-        self.generation+=1
-        print(f"Gazebo・DRAGONを起動します（起動番号 {self.generation}）",flush=True)
-        # ROS masterは専用。前回launchが残したrobot parameterを消して初期値の混在を防ぐ。
-        # /use_sim_timeは保持する。
-        if self.rospy.has_param("/dragon"):
-            self.rospy.delete_param("/dragon")
-        if self.rospy.has_param("/robot_description"):
-            self.rospy.delete_param("/robot_description")
+    def start_gazebo(self):
+        """空の専用ROS master上でGazeboを一度だけ起動する。"""
+        print(f"[Gazebo] 起動（試行{self.trial}・起動{self.attempt}回目）",flush=True)
         cmd=["roslaunch","dragon","bringup.launch","sim:=true","rm:=false",
              "simulation:=true","real_machine:=false","full_vectoring_mode:=true",
              "new_model:=true","link_num:=quad","battery:=true","launch_gazebo:=true",
              "spawn_x:=0.0","spawn_y:=0.0","spawn_yaw:=0.0","takeoff_height:=1.0",
              "headless:="+("false" if self.cfg["simulation"]["gui"] else "true")]
-        self.launch=Process(cmd,self.directory/("gazebo_%03d.log"%self.generation))
+        self.launch=Process(cmd,self.directory/"process_logs"/(self.log_prefix+"_gazebo.log"))
         self.clock_last=None
         self.clock_wall=time.monotonic()
         for key,(topic,typ) in self.msgs.items():
-            epoch=self.epoch
-            self.subs.append(self.rospy.Subscriber(topic,typ,lambda msg,k=key,e=epoch:self.callback(k,msg,e),
+            self.subs.append(self.rospy.Subscriber(topic,typ,lambda msg,k=key:self.callback(k,msg),
                                                   queue_size=1000,tcp_nodelay=True))
-        for key,t in (("start",self.Empty),("takeoff",self.Empty),("land",self.Empty)):
+        for key,t in (("start",self.Empty),("takeoff",self.Empty)):
             self.pubs[key]=self.rospy.Publisher("/dragon/teleop_command/"+key,t,queue_size=1)
         self.pubs["nav"]=self.rospy.Publisher(TOPICS[0],self.FlightNav,queue_size=10)
         self.pubs["joints"]=self.rospy.Publisher("/dragon/joints_ctrl",self.JointState,queue_size=1)
         self.pubs["rpy"]=self.rospy.Publisher("/dragon/final_target_baselink_rpy",self.Vector3Stamped,queue_size=1)
         deadline=time.monotonic()+self.t["startup"]
         while time.monotonic()<deadline:
-            if not self.launch.alive():
-                raise EnvironmentError_("Gazebo起動失敗")
+            if not self.core.alive() or not self.launch.alive():
+                raise EnvironmentError_("ROS/Gazebo起動失敗")
             if self.rospy.Time.now().to_sec()>0 and self.rospy.has_param("/dragon/navigation/takeoff_height"):
                 with self.lock:
                     if all(k in self.cache for k in ("state","cog","base","joints")):
@@ -289,6 +234,8 @@ class Session:
             raise EnvironmentError_("Gazebo・DRAGON起動タイムアウト")
         deadline=time.monotonic()+self.t["ready"]
         while time.monotonic()<deadline:
+            if not self.core.alive() or not self.launch.alive():
+                raise EnvironmentError_("ROS/Gazebo準備中に終了")
             if all(p.get_num_connections()>0 for p in self.pubs.values()):
                 try:
                     self.sample()
@@ -309,9 +256,6 @@ class Session:
         self.verified_fixed={a:fixed[a] for a in AXES if a!="xy"}
         # 既存物理刻みと設定値を保存。同じ設定で再起動。
         phys=self.rpc("speed",{"step":self.cfg["simulation"]["physics_step"],"speed":self.cfg["simulation"]["speed"]})
-        if self.last_physics is not None and phys!=self.last_physics:
-            raise EnvironmentError_("再起動後の物理設定が変化")
-        self.last_physics=phys
         self.capture_model(fixed,phys,cmd)
         self.clock_last=None
         self.clock_wall=time.monotonic()
@@ -383,11 +327,9 @@ class Session:
             if not all(math.isclose(values[a][k],v,abs_tol=1e-8,rel_tol=0) for k,v in zip(KEYS,target)):
                 raise EnvironmentError_("実際のゲインが基準または要求値と不一致: "+a)
 
-    def callback(self,key,msg,epoch):
+    def callback(self,key,msg):
         t=self.rospy.Time.now().to_sec()
         with self.lock:
-            if epoch!=self.epoch:
-                return
             self.cache[key]=(t,msg)
             if key=="cog":
                 try:
@@ -547,7 +489,7 @@ class Session:
                 pid_targets = None if pid is None or not 0 <= now-pt <= self.t["odom"] else {
                     axis:{"目標位置":float(getattr(pid,axis).target_p),"偏差":float(getattr(pid,axis).err_p)}
                     for axis in "xyz"}
-            report={"起動番号":self.generation,"段階":label,"経過_sim_s":round(now-start,3),
+            report={"試行番号":self.trial,"起動試行番号":self.attempt,"段階":label,"経過_sim_s":round(now-start,3),
                     "計測数":count,"連続成立秒":round(current,3),"最長成立秒":round(best,3),
                     "最大サンプル間隔秒":round(max_gap,4),"サンプル間隔超過数":gap_count,
                     "未達回数":dict(bad_counts),"実測":None if latest is None else latest.__dict__,
@@ -601,6 +543,7 @@ class Session:
         if bag.exists() or Path(str(bag)+".active").exists():
             raise EnvironmentError_("既存bagとの重複")
         name="pid_bag_"+bag.stem
+        nav_connections=self.pubs["nav"].get_num_connections()
         self.bag=Process(["rosbag","record","-O",str(bag),"__name:="+name]+TOPICS,
                          self.directory/"process_logs"/(bag.stem+".log"))
         deadline=time.monotonic()+self.t["bag"]
@@ -610,7 +553,9 @@ class Session:
             # 全トピックの購読登録を確認。実データはクローズ後に確認。
             _,sub,_=self.master.getSystemState()
             registered={t for t,nodes in sub if "/"+name in nodes}
-            if set(TOPICS)<=registered and Path(str(bag)+".active").exists():
+            # navは低頻度。登録だけでなく接続完了を待って初期目標を記録する。
+            if (set(TOPICS)<=registered and Path(str(bag)+".active").exists()
+                    and self.pubs["nav"].get_num_connections()>nav_connections):
                 print("[rosbag] 記録開始",flush=True)
                 return
             time.sleep(.02)
@@ -692,33 +637,21 @@ class Session:
             print("[事後ホバリング] 完了",flush=True)
         return status,reason,maxlate
 
-    def land(self):
-        # 正常/飛行継続可能なら基準へ復元して着陸。異常状態では再起動へ。
-        state=self.state()
-        if state==0:
-            return
-        if state!=5:
-            raise EnvironmentError_("着陸復旧不可: state="+str(state))
-        print("[着陸] 開始",flush=True)
-        self.gains(self.cfg["baseline_xy"])
-        self.clock_wall=time.monotonic()
-        self.pubs["land"].publish(self.Empty())
-        self.wait(self.t["land"],lambda:self.state()==0,"着陸・モータ停止")
-        print("[着陸] 完了（モータ停止）",flush=True)
-
     def execute(self,condition,bag,ref):
         rows={}
         status,reason=UNKNOWN,"未実行"
         monitor=None
         begin=None
         wall=None
-        needs_restart=False
         try:
             if shutil.disk_usage(self.directory).free < self.cfg["simulation"]["min_free_gb"]*1024**3:
                 raise EnvironmentError_("保存空き容量不足")
             self.prepare()
             # 基準ホバリング成立後にrosbagの記録を開始する。
             self.begin_bag(bag)
+            # 最初の異なるWaypointに到達する前の不合格でもnavが欠落しないよう、
+            # 記録開始後、ゲイン変更前に既に指令中の原点を一度だけ再送する。
+            self.publish(self.cfg["origin"],yaw=True)
             s=self.sample()
             rows["事前ホバリング実測"]=json.dumps(s.__dict__,ensure_ascii=False)
             rows["事前PID項"]=json.dumps(self.pid_snapshot())
@@ -748,6 +681,8 @@ class Session:
                 rows["最大指令遅延_s"]=late
             rows["評価終了時刻_sim_s"]=min(end,self.rospy.Time.now().to_sec())
             rows["実測リアルタイムファクタ"]=max(0,rows["評価終了時刻_sim_s"]-begin)/max(.001,time.monotonic()-wall)
+            # 不合格と環境異常を区別する。ROS/Gazeboの停止・時刻停止は判定不能。
+            self.clock()
             # 競合する動的ゲイン変更がなかったか確認。
             after=self.gains()
             self.verify(after,{**{a:self.cfg["baseline_"+a] for a in AXES},"xy":condition})
@@ -759,12 +694,10 @@ class Session:
         except KeyboardInterrupt:
             # 中断は有効な試行にも判定不能回数にも数えない。
             raise
-        except HoverTimeout as e:
+        except Exception as e:
             status,reason=UNKNOWN,str(e)
-            needs_restart=False  # まず着陸で復旧を試みる
-        except (EnvironmentError_,RuntimeError,ValueError) as e:
-            status,reason=UNKNOWN,str(e)
-            needs_restart=True
+            if not isinstance(e,(EnvironmentError_,RuntimeError,ValueError)):
+                traceback.print_exc()
         finally:
             if monitor:
                 rows.update(monitor.metrics())
@@ -773,19 +706,61 @@ class Session:
             try:
                 rows["rosbag確認"],quality=self.end_bag(bag,begin,rows.get("評価終了時刻_sim_s"))
                 rows["rosbag品質"]=json.dumps(quality,ensure_ascii=False)
-            except EnvironmentError_ as e:
+            except Exception as e:
                 rows["rosbag確認"]="異常"
                 status,reason=UNKNOWN,reason+" / "+str(e)
-                needs_restart=True
-        # ここから復旧。判定と着陸は分離する。
-        try:
-            if needs_restart:
-                raise EnvironmentError_("環境異常のため再起動")
-            self.land()
-            rows["着陸結果"]="モータ停止"
-            rows["復旧方法"]="基準ゲイン復元・着陸"
-        except (EnvironmentError_,RuntimeError,ValueError) as e:
-            rows["着陸結果"]=str(e)
-            rows["復旧方法"]="Gazebo・DRAGON再起動"
-            needs_restart=True
-        return status,reason,rows,needs_restart
+        # 着陸・基準ゲイン復元は行わない。記録を閉じ、新しい環境を起動する。
+        return status,reason,rows
+
+
+def worker_main():
+    """親に起動完了と飛行結果を伝え、ROS初期化を試行間で共有しない。"""
+    import argparse
+    import yaml
+
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory",type=Path)
+    parser.add_argument("trial",type=int)
+    parser.add_argument("attempt",type=int)
+    parser.add_argument("gains",type=float,nargs=3)
+    args=parser.parse_args()
+    directory=args.directory.resolve()
+    snapshot=yaml.safe_load((directory/"experiment_config.yaml").read_text())
+    cfg,ref=snapshot["config"],snapshot["reference"]
+    session=Session(cfg,directory,args.trial,args.attempt)
+    prefix=directory/"process_logs"/session.log_prefix
+    ready=Path(str(prefix)+".ready.yaml")
+    result=Path(str(prefix)+".result.yaml")
+    bag=directory/"rosbag"/f"trial_{args.trial:04d}.bag"
+    started=False
+    outcome=None
+
+    def interrupt(_signum,_frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM,interrupt)
+    try:
+        session.start()
+        # /clockが実際に進むことも起動完了の条件にする。
+        first=session.clock()
+        while session.clock()<=first:
+            time.sleep(.02)
+        save_yaml(ready,{"startup_ready":True})
+        started=True
+        print("[Gazebo] 起動完了",flush=True)
+        status,reason,metrics=session.execute(tuple(args.gains),bag,ref)
+        outcome={"started":True,"status":status,"reason":reason,"metrics":metrics}
+    except KeyboardInterrupt:
+        return 130
+    except Exception as e:
+        if not isinstance(e,EnvironmentError_):
+            traceback.print_exc()
+        outcome={"started":started,"status":UNKNOWN,"reason":str(e),"metrics":{}}
+    finally:
+        session.close()
+    save_yaml(result,outcome)
+    return 0
+
+
+if __name__=="__main__":
+    sys.exit(worker_main())

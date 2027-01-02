@@ -30,7 +30,7 @@ def fingerprint(cfg):
 
 def implementation_hash():
     h=hashlib.sha256()
-    for name in ("core.py","ros_runner.py","ros_rpc.py","run_search.py","lifecycle.py"):
+    for name in ("core.py","ros_runner.py","ros_rpc.py","run_search.py","lifecycle.py","trial_supervisor.py"):
         h.update((HERE/name).read_bytes())
     return h.hexdigest()
 
@@ -181,16 +181,18 @@ def cli():
 
 
 def run(cfg,stage,cs,directory,ref,resume):
-    from ros_runner import Session,EnvironmentError_
+    from trial_supervisor import TrialSupervisor, StartupExhausted
     journal=Journal(directory,cfg,stage,resume)
-    session=Session(cfg,directory)
+    supervisor=TrialSupervisor(cfg,directory)
     running=None
     old_term=signal.getsignal(signal.SIGTERM)
-    def stop_requested(_signum, _frame):
+
+    def stop_requested(_signum,_frame):
         raise KeyboardInterrupt
+
     signal.signal(signal.SIGTERM,stop_requested)
     try:
-        session.start()
+        supervisor.open()
 
         def evaluate(c,phase):
             nonlocal running
@@ -204,28 +206,12 @@ def run(cfg,stage,cs,directory,ref,resume):
                 retry_text=f"（再試行{retry}回目）" if retry else ""
                 display_phase="基準条件確認" if stage=="baseline" or phase=="基準確認" else "探索"
                 print(f"\n試行{running['試行番号']} | {display_phase} | XY: Kp={c[0]}, Ki={c[1]}, Kd={c[2]} | {rep}回目{retry_text}",flush=True)
-                status,reason,metrics,restart=session.execute(c,bag,ref)
+                # 1回のexecuteで必ず環境を終了。判定不能ならJournalが同じ繰り返しを再試行。
+                status,reason,metrics=supervisor.execute(c,bag)
                 journal.complete(running,status,reason,metrics)
                 running=None
                 print(f"[判定] {status}：{reason}",flush=True)
-                if restart:
-                    # 基準条件が不成立で打ち切り確定した場合は、追加の復旧飛行をせず終了処理へ。
-                    _,terminal_status,next_attempt=journal.progress(c,phase)
-                    if (stage=="baseline" or phase=="基準確認") and next_attempt is None and terminal_status!=ACCEPTED:
-                        print("基準条件の実行上限または不合格に到達したため、再起動せず終了します。",flush=True)
-                        return terminal_status
-                    # 一回の自動再起動で復旧しない場合、保存済みログを残して停止。
-                    session.restart()
-                    # ライフサイクル自体が復旧したことをホバリングまで確認する。
-                    try:
-                        session.prepare()
-                        session.land()
-                    except (EnvironmentError_,RuntimeError,ValueError) as e:
-                        raise EnvironmentError_("再起動後の基準飛行復旧に失敗: "+str(e)) from e
-                    # 高速時の計測・記録・時刻異常は原因確認を優先して停止。
-                    if status==UNKNOWN and cfg["simulation"]["speed"]>1:
-                        raise EnvironmentError_("高速実行の判定不能。原因確認後に再開してください")
-        # baseline段階ではその3回を採用判定一覧に直接記録する。
+
         baseline=tuple(cfg["baseline_xy"])
         baseline_phase="探索" if stage=="baseline" else "基準確認"
         if evaluate(baseline,baseline_phase)!=ACCEPTED:
@@ -233,7 +219,6 @@ def run(cfg,stage,cs,directory,ref,resume):
             return 2
         if stage!="baseline":
             for c in cs:
-                # 基準確認と探索の行は分離。探索条件の試行も独立に3回実施。
                 evaluate(tuple(c),"探索")
         print("完了:",directory,flush=True)
         return 0
@@ -242,18 +227,29 @@ def run(cfg,stage,cs,directory,ref,resume):
             journal.complete(running,INTERRUPTED,"手動中断",{})
         print("中断しました。--resume で再開してください。",flush=True)
         return 130
+    except StartupExhausted as e:
+        if running is not None:
+            journal.complete(running,INTERRUPTED,str(e),{"起動試行回数":cfg["startup_attempts"]})
+        print("停止:",e,"／飛行未実施のため、同じ条件から再開できます。",file=sys.stderr,flush=True)
+        return 2
     except Exception as e:
         if running is not None:
-            journal.complete(running,UNKNOWN,"実行環境異常: "+str(e),{})
+            journal.complete(running,INTERRUPTED,"実行環境異常: "+str(e),{})
         print("停止:",e,file=sys.stderr,flush=True)
         return 2
     finally:
+        # 途中で失敗した場合にも所有トークンに紐づくプロセスを全回収。
+        handlers={sig:signal.signal(sig,signal.SIG_IGN) for sig in (signal.SIGINT,signal.SIGTERM)}
+        clean=True
         try:
-            clean=session.close()
+            supervisor.close()
+        except Exception as e:
+            print("終了確認失敗:",e,"／次回起動時に所有情報を使って回収します。",file=sys.stderr)
+            clean=False
         finally:
+            signal.signal(signal.SIGINT,handlers[signal.SIGINT])
             signal.signal(signal.SIGTERM,old_term)
         if not clean:
-            # 正常終了として報告せず、残存プロセス回収用の所有記録を保持する。
             return 2
 
 

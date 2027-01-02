@@ -24,7 +24,7 @@ FIELDS = [
     "最大計測間隔_s", "最大指令遅延_s", "計測数", "事前PID項", "事前ホバリング実測",
     "実測リアルタイムファクタ", "速度設定", "GUI", "復旧方法", "着陸結果", "設定Z_Kp", "設定Z_Ki", "設定Z_Kd", "ゲイン反映時刻_sim_s", "軌道開始時刻_sim_s", "評価終了時刻_sim_s", "最終維持窓最大X偏差_m", "最終維持窓最大Y偏差_m", "最終維持窓最大Z偏差_m", "rosbag品質", "実行ステータス",
     "最大経路逸脱_m", "経路逸脱連続超過最大_s", "最大経路投影進捗_m",
-    "最終位置距離_m", "最終維持窓最大距離_m"
+    "最終位置距離_m", "最終維持窓最大距離_m", "起動試行回数"
 ]
 SUMMARY_FIELDS = ["XY_Kp","XY_Ki","XY_Kd","1回目","2回目","3回目","条件判定","試行番号一覧","合格回数","不合格回数","判定不能実行回数"]
 
@@ -82,8 +82,16 @@ def validate(cfg):
     for vals in [cfg["baseline_xy"], cfg["baseline_z"], cfg["baseline_roll_pitch"], cfg["baseline_yaw"]] + cfg["pilot_xy"]:
         if len(vals) != 3 or any(not math.isfinite(v) or not 0 <= v <= m for v,m in zip(vals,(50,20,50))):
             raise ValueError("基準値またはpilotの値が範囲外")
-    if cfg["repetitions"] != 3 or cfg["max_retries"] != 1:
-        raise ValueError("仕様は有効試行3回、判定不能時は初回を含め最大2回（max_retries: 1）")
+    if cfg["repetitions"] != 3:
+        raise ValueError("有効試行は3回")
+    if type(cfg["max_retries"]) is not int or not 0 <= cfg["max_retries"] <= 10:
+        raise ValueError("max_retriesは0〜10の整数")
+    if type(cfg["startup_attempts"]) is not int or not 1 <= cfg["startup_attempts"] <= 10:
+        raise ValueError("startup_attemptsは1〜10の整数")
+    if not isinstance(cfg["restart_wait"], (float,int)) or not math.isfinite(cfg["restart_wait"]) or cfg["restart_wait"] < 0:
+        raise ValueError("restart_waitは0以上の有限秒")
+    if not isinstance(cfg["timeout"].get("worker_wall"), (float,int)) or cfg["timeout"]["worker_wall"] <= 0:
+        raise ValueError("timeout.worker_wallは正の秒数")
     if not math.isfinite(cfg["simulation"]["speed"]) or cfg["simulation"]["speed"] < 1:
         raise ValueError("速度は有限の1以上にしてください")
     if cfg["simulation"]["gui"] and cfg["simulation"]["speed"] != 1:
